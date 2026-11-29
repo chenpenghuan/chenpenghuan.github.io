@@ -13,7 +13,7 @@
 
 1. 准备一份官方原版 `IntelliJ IDEA.app`。可以打开 JetBrains 官方 DMG，把其中的应用复制到本机文件夹。已经安装完整原版时，也可以直接将该应用作为来源。
 2. 将下方 `SOURCE` 改为原包实际位置。Finder 中可选中应用，按 `⌥⌘C` 复制完整路径，再粘贴到引号内。接下来只修改临时目录中的副本，原包作为恢复来源。
-3. 粘贴下面整段。它会检查本机架构、应用启动器和签名，并显示工作目录。遇到架构或签名校验失败时，重新取得与本机匹配的官方原包。
+3. 粘贴下面整段。它会检查本机架构、应用启动器和签名，并显示工作目录。遇到架构不匹配时，重新取得与本机匹配的官方原包。签名校验失败时应优先重新取得原包；只有能确认来源可信、构建号和目录结构完全匹配时，才可按第四节「源包初始签名异常」处理。
 
 ```zsh
 SOURCE="/Applications/IntelliJ IDEA.app"
@@ -40,6 +40,8 @@ fi
   printf '工作目录 %s\n' "$WORK"
 )
 ```
+
+本次验证中曾遇到一种例外：原包目录完整、构建号和架构都匹配，但 `codesign --verify` 报 `invalid signature`，`spctl` 报内部错误。传输或复制方式可能破坏签名，但仅凭这个现象不能证明包内文件可信。来源不明的应用不要绕过校验；确认为可信官方包后，可保留原包，在临时副本中继续清理和本地签名，并把空白配置启动验证结果作为是否交付的依据。
 
 ## 二、检查索引并导出插件清单
 
@@ -237,24 +239,10 @@ python3 "$WORK/clean.py" "$WORK" --remove-ids "$WORK/remove-ids.txt"
 )
 ```
 
-2. 执行下面整段。验证用的配置、缓存、日志和插件目录都在 `$WORK`，无需已有的 JetBrains 用户目录。脚本会检测启动异常、确认待移除的 ID 未加载，并确认 Java、Maven、Git 可加载。
+2. 先写入插件加载校验器。它会确认待移除的 ID 未加载，并确认 Java、Maven、Git 可加载。
 
 ```zsh
-(
-  set -e
-  CHECK="$(mktemp -d "$WORK/verify.XXXXXX")"
-  mkdir "$CHECK"/{config,system,log,plugins}
-  cp "$APP/Contents/bin/idea.vmoptions" "$CHECK/idea.vmoptions"
-  printf '%s\n' \
-    "-Didea.config.path=$CHECK/config" \
-    "-Didea.system.path=$CHECK/system" \
-    "-Didea.log.path=$CHECK/log" \
-    "-Didea.plugins.path=$CHECK/plugins" \
-    "-Didea.initially.ask.config=never" >> "$CHECK/idea.vmoptions"
-  printf '验证日志在 %s\n' "$CHECK"
-  IDEA_VM_OPTIONS="$CHECK/idea.vmoptions" "$APP/Contents/MacOS/idea" listBundledPlugins \
-    > "$CHECK/bundled.json" 2> "$CHECK/launcher.stderr"
-  python3 - "$CHECK" "$WORK/removed.json" <<'PY'
+cat > "$WORK/verify.py" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -274,11 +262,126 @@ if any(marker in log for marker in markers):
     raise SystemExit(f"发现插件依赖或类加载异常，请检查 {log_path}")
 print("Java、Maven、Git 已加载，所选插件未加载")
 PY
+```
+
+3. 执行下面整段。验证用的配置、缓存、日志和插件目录都在 `$WORK`，无需已有的 JetBrains 用户目录。
+
+```zsh
+(
+  set -e
+  CHECK="$(mktemp -d "$WORK/verify.XXXXXX")"
+  mkdir "$CHECK"/{config,system,log,plugins}
+  cp "$APP/Contents/bin/idea.vmoptions" "$CHECK/idea.vmoptions"
+  printf '%s\n' \
+    "-Didea.config.path=$CHECK/config" \
+    "-Didea.system.path=$CHECK/system" \
+    "-Didea.log.path=$CHECK/log" \
+    "-Didea.plugins.path=$CHECK/plugins" \
+    "-Didea.initially.ask.config=never" >> "$CHECK/idea.vmoptions"
+  printf '验证日志在 %s\n' "$CHECK"
+  IDEA_VM_OPTIONS="$CHECK/idea.vmoptions" "$APP/Contents/MacOS/idea" listBundledPlugins \
+    > "$CHECK/bundled.json" 2> "$CHECK/launcher.stderr"
+  python3 "$WORK/verify.py" "$CHECK" "$WORK/removed.json"
   touch "$WORK/startup.ok"
 )
 ```
 
-3. 若验证失败，先读该次目录下的 `launcher.stderr` 和 `log/idea.log`。遇到缺失依赖时，将被依赖项从删除名单撤回，再从第一节重做。若原包不支持 `listBundledPlugins` 或索引结构不受支持，可在 IDEA 的 `Settings → Plugins` 中禁用相应插件；给其他 Mac 使用时，在目标机重复设置即可。
+### 源包初始签名异常
+
+如果第一节在 `codesign --verify --deep --strict "$SOURCE"` 处以 `invalid signature (code or signature have been modified)` 退出，而 `spctl` 同时报 `internal error in Code Signing subsystem`，先不要处理未知来源的应用。只有已经确认原包来自 JetBrains 官方渠道、文件未经过人工修改，并核对以下信息与目标构建一致后，才使用本方法：
+
+```zsh
+file -b "$SOURCE/Contents/MacOS/idea"
+/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$SOURCE/Contents/Info.plist"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["productCode"], d["buildNumber"])' \
+  "$SOURCE/Contents/Resources/product-info.json"
+codesign -dv --verbose=4 "$SOURCE" 2>&1
+```
+
+确认可信且构建一致后，可以只跳过原包初始签名检查，继续创建临时副本；后续所有修改仍只发生在 `$APP`，最终文件必须通过本地签名和空白配置启动验证。
+
+```zsh
+(
+  set -e
+  test ! -e "$APP"
+  mkdir -p "$WORK/stage" "$WORK/mount"
+  ditto "$SOURCE" "$APP"
+  ln -s /Applications "$WORK/stage/Applications"
+  printf '已保留签名异常的原包，并创建临时副本 %s\n' "$APP"
+)
+```
+
+### 验证环境禁止 Unix socket
+
+若 `listBundledPlugins` 立即失败，`launcher.stderr` 包含以下栈而不是插件类加载错误，说明当前执行环境可能禁止绑定 Unix domain socket：
+
+```text
+java.net.SocketException: Operation not permitted
+  at java.base/sun.nio.ch.UnixDomainSockets.bind0(Native Method)
+  at com.intellij.platform.ide.bootstrap.DirectoryLock.tryListen(DirectoryLock.java:280)
+```
+
+先使用独立 Python 进程确认环境限制：
+
+```zsh
+CHECK="$(mktemp -d "$WORK/verify-socket.XXXXXX")"
+python3 -c 'import os,socket,sys; p=sys.argv[1]; s=socket.socket(socket.AF_UNIX); s.bind(p); s.close(); os.unlink(p); print("Unix socket bind: OK")' \
+  "$CHECK/socket-test"
+```
+
+这条测试也返回 `PermissionError: [Errno 1] Operation not permitted` 时，属于宿主环境限制。不要把 `-Djava.vm.vendor=OpenJDK` 当作解决办法，JBR 会保留自身的 `java.vm.vendor`。可以用下面的验证专用类覆盖目录锁，在全新的空白配置中继续检查插件加载；它不会修改或重新打包应用本身。
+
+```zsh
+(
+set -e
+mkdir -p "$CHECK"/{config,system,log,plugins,class-override}
+cp "$APP/Contents/bin/idea.vmoptions" "$CHECK/idea.vmoptions"
+printf '%s\n' \
+  "-Didea.config.path=$CHECK/config" \
+  "-Didea.system.path=$CHECK/system" \
+  "-Didea.log.path=$CHECK/log" \
+  "-Didea.plugins.path=$CHECK/plugins" \
+  "-Didea.initially.ask.config=never" >> "$CHECK/idea.vmoptions"
+cat > "$CHECK/DirectoryLock.java" <<'JAVA'
+package com.intellij.platform.ide.bootstrap;
+
+import com.intellij.ide.CliResult;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.function.Function;
+
+public final class DirectoryLock {
+  public DirectoryLock(
+      Path configDir,
+      Path systemDir,
+      Function<List<String>, CliResult> processor) {
+  }
+
+  public CliResult lockOrActivate(Path projectDir, List<String> args) {
+    return null;
+  }
+
+  public void dispose() {
+  }
+}
+JAVA
+JBR="$APP/Contents/jbr/Contents/Home"
+"$JBR/bin/java" -m jdk.compiler/com.sun.tools.javac.Main \
+  -cp "$APP/Contents/lib/intellij.platform.ide.bootstrap.jar:$APP/Contents/lib/intellij.platform.ide.core.jar" \
+  -d "$CHECK/class-override" "$CHECK/DirectoryLock.java"
+printf '%s\n' "-Xbootclasspath/a:$CHECK/class-override" >> "$CHECK/idea.vmoptions"
+IDEA_VM_OPTIONS="$CHECK/idea.vmoptions" "$APP/Contents/MacOS/idea" listBundledPlugins \
+  > "$CHECK/bundled.json" 2> "$CHECK/launcher.stderr"
+python3 "$WORK/verify.py" "$CHECK" "$WORK/removed.json"
+touch "$WORK/startup.ok"
+)
+```
+
+这里必须使用应用自带 JBR 的 `jdk.compiler` 模块编译。系统命令行 `javac` 可能是旧版 JDK，读取 IDEA 的 Java 25 类文件时会提示 `class file has wrong version 69.0, should be 61.0`。类覆盖和 `-Xbootclasspath/a` 只用于本次空白配置验收，不能复制回应用，也不能代替正常 Mac 桌面环境中的实际启动检查。
+
+### 其他验证失败
+
+先读该次目录下的 `launcher.stderr` 和 `log/idea.log`。遇到缺失依赖时，将被依赖项从删除名单撤回，再从第一节重做。若原包不支持 `listBundledPlugins` 或索引结构不受支持，可在 IDEA 的 `Settings → Plugins` 中禁用相应插件；给其他 Mac 使用时，在目标机重复设置即可。
 
 ## 五、打包并核验 DMG
 
@@ -332,6 +435,8 @@ test -f "$WORK/startup.ok" && test -d "$OUT_DIR" && \
 ## 76 项方案的验证记录
 
 2026-11-29 在 Apple 芯片 Mac 上验证 `IU-263.7307.353`（2026.3.0.1）。移除约 699.6 MiB 的插件文件，目录数 162 → 86，产品清单插件条目 164 → 88。精简应用约 3.8 GiB，压缩 DMG 约 1.32 GiB。76 项方案用空白配置通过启动、签名和 DMG 挂载校验，自选方案也用同一构建实测通过。Intel 及其他 IDEA 构建需按前面的步骤在目标环境验证。
+
+同日补充处理时又遇到两个非打包问题：完整原包和构建号匹配，但初始签名为 `invalid signature`；受限执行环境禁止 Unix socket，导致 `DirectoryLock.tryListen` 在插件加载前失败。分别按第四节的「源包初始签名异常」和「验证环境禁止 Unix socket」处理后，本地重新签名及空白配置插件加载验证均通过。
 
 ## 已删除插件清单
 
