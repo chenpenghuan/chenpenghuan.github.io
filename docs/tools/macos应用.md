@@ -303,3 +303,7 @@ end run
 ```
 ![新建文本文件.png](/assets/images/新建文件-快速操作.png)
 [新建文本文件.workflow.zip](/assets/files/新建文本文件.workflow.zip)
+
+## python&node安装
+
+python使用uv，node使用fnm
